@@ -1,6 +1,6 @@
 [package]
 name = "thecargo"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Shared building blocks of the TheCargo Rust services: auth, errors, i18n, extraction, events, ClickHouse, observability"

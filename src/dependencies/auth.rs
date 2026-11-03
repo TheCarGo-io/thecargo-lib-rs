@@ -322,6 +322,10 @@ pub fn user_revocation_key(user_id: Uuid) -> String {
     format!("user:{user_id}:revoked_at")
 }
 
+pub fn user_stale_key(user_id: Uuid) -> String {
+    format!("user:{user_id}:stale_at")
+}
+
 pub fn active_sessions_key(user_id: Uuid) -> String {
     format!("user:{user_id}:sids")
 }
@@ -333,18 +337,20 @@ pub fn session_pending_key(session_id: &str) -> String {
 #[derive(Debug, Default)]
 struct TokenState {
     revoked_at: Option<String>,
-    session_count: i64,
+    stale_at: Option<String>,
     session_member: Option<f64>,
     pending: Option<String>,
     role_version: Option<String>,
 }
 
-// Redis being down must not lock everyone out: any failure reads as "nothing recorded".
-async fn token_state(redis: &ConnectionManager, user: &TokenPayload) -> TokenState {
+type StateRow = (Option<String>, Option<String>, Option<f64>, Option<String>);
+
+// Redis being down must not lock everyone out: any failure reads as "no answer" and the token passes.
+async fn token_state(redis: &ConnectionManager, user: &TokenPayload) -> Option<TokenState> {
     let session = user.session_id.as_deref().unwrap_or_default();
     let mut pipe = redis::pipe();
     pipe.get(user_revocation_key(user.user_id))
-        .zcard(active_sessions_key(user.user_id))
+        .get(user_stale_key(user.user_id))
         .zscore(active_sessions_key(user.user_id), session)
         .get(session_pending_key(session));
     if let Some(role_id) = user.role_id {
@@ -354,36 +360,30 @@ async fn token_state(redis: &ConnectionManager, user: &TokenPayload) -> TokenSta
     let mut conn = redis.clone();
     let query = async {
         if user.role_id.is_some() {
-            pipe.query_async::<(Option<String>, i64, Option<f64>, Option<String>, Option<String>)>(&mut conn).await.map(
-                |(revoked_at, session_count, session_member, pending, role_version)| TokenState {
+            pipe.query_async::<(Option<String>, Option<String>, Option<f64>, Option<String>, Option<String>)>(&mut conn)
+                .await
+                .map(|(revoked_at, stale_at, session_member, pending, role_version)| TokenState {
                     revoked_at,
-                    session_count,
+                    stale_at,
                     session_member,
                     pending,
                     role_version,
-                },
-            )
+                })
         } else {
-            pipe.query_async::<(Option<String>, i64, Option<f64>, Option<String>)>(&mut conn).await.map(
-                |(revoked_at, session_count, session_member, pending)| TokenState {
-                    revoked_at,
-                    session_count,
-                    session_member,
-                    pending,
-                    role_version: None,
-                },
-            )
+            pipe.query_async::<StateRow>(&mut conn).await.map(|(revoked_at, stale_at, session_member, pending)| {
+                TokenState { revoked_at, stale_at, session_member, pending, role_version: None }
+            })
         }
     };
     match tokio::time::timeout(TOKEN_STATE_TIMEOUT, query).await {
-        Ok(Ok(state)) => state,
+        Ok(Ok(state)) => Some(state),
         Ok(Err(err)) => {
             tracing::warn!(error = %err, "token state unavailable; letting the token through");
-            TokenState::default()
+            None
         }
         Err(_) => {
             tracing::warn!("token state timed out; letting the token through");
-            TokenState::default()
+            None
         }
     }
 }
@@ -393,7 +393,13 @@ fn parse_whole(raw: &str) -> Option<i64> {
 }
 
 async fn enforce_token_state(redis: &ConnectionManager, user: &TokenPayload) -> Result<(), ApiError> {
-    let state = token_state(redis, user).await;
+    match token_state(redis, user).await {
+        Some(state) => check_token_state(&state, user),
+        None => Ok(()),
+    }
+}
+
+fn check_token_state(state: &TokenState, user: &TokenPayload) -> Result<(), ApiError> {
     let has_session = user.session_id.as_deref().is_some_and(|sid| !sid.is_empty());
 
     if let (Some(revoked_at), Some(issued_at)) = (state.revoked_at.as_deref().and_then(parse_whole), user.issued_at)
@@ -405,6 +411,15 @@ async fn enforce_token_state(redis: &ConnectionManager, user: &TokenPayload) -> 
             "Session revoked; please sign in again",
         ));
     }
+    if let (Some(stale_at), Some(issued_at)) = (state.stale_at.as_deref().and_then(parse_whole), user.issued_at)
+        && issued_at < stale_at
+    {
+        return Err(ApiError::http_coded(
+            StatusCode::UNAUTHORIZED,
+            "token_stale",
+            "Account access changed; please refresh your session",
+        ));
+    }
     if has_session && state.pending.is_some() {
         return Err(ApiError::http_coded(
             StatusCode::FORBIDDEN,
@@ -412,7 +427,7 @@ async fn enforce_token_state(redis: &ConnectionManager, user: &TokenPayload) -> 
             "Waiting for one of your other devices to approve this sign-in",
         ));
     }
-    if has_session && state.session_count != 0 && state.session_member.is_none() {
+    if has_session && state.session_member.is_none() {
         return Err(ApiError::http_coded(
             StatusCode::UNAUTHORIZED,
             "session_superseded",
@@ -620,5 +635,46 @@ mod tests {
         assert_eq!(parse_whole("1790000100"), Some(1_790_000_100));
         assert_eq!(parse_whole("1790000100.7"), Some(1_790_000_100));
         assert_eq!(parse_whole("soon"), None);
+    }
+
+    fn session_payload() -> TokenPayload {
+        decode_access_token(&sign(&user(&json!({"sid": Uuid::new_v4()}))), &keys()).unwrap()
+    }
+
+    fn code_of(error: &ApiError) -> Value {
+        serde_json::to_value(error.render(crate::i18n::Lang::En)).unwrap()["params"]["code"].clone()
+    }
+
+    #[test]
+    fn an_unknown_session_is_refused_even_when_no_slot_is_held() {
+        let error = check_token_state(&TokenState::default(), &session_payload()).unwrap_err();
+        assert_eq!(code_of(&error), "session_superseded");
+    }
+
+    #[test]
+    fn a_held_session_passes() {
+        let state = TokenState { session_member: Some(1.0), ..TokenState::default() };
+        assert!(check_token_state(&state, &session_payload()).is_ok());
+    }
+
+    #[test]
+    fn a_token_without_a_session_passes_when_no_slot_is_held() {
+        let payload = decode_access_token(&sign(&user(&json!({}))), &keys()).unwrap();
+        assert!(check_token_state(&TokenState::default(), &payload).is_ok());
+    }
+
+    #[test]
+    fn a_token_issued_before_the_stale_mark_asks_for_a_refresh() {
+        let payload = decode_access_token(&sign(&user(&json!({"iat": 1999}))), &keys()).unwrap();
+        let state = TokenState { stale_at: Some("2000".to_owned()), ..TokenState::default() };
+        let error = check_token_state(&state, &payload).unwrap_err();
+        assert_eq!(code_of(&error), "token_stale");
+    }
+
+    #[test]
+    fn a_token_issued_at_the_stale_mark_passes() {
+        let payload = decode_access_token(&sign(&user(&json!({"iat": 2000}))), &keys()).unwrap();
+        let state = TokenState { stale_at: Some("2000".to_owned()), ..TokenState::default() };
+        assert!(check_token_state(&state, &payload).is_ok());
     }
 }
