@@ -227,6 +227,17 @@ pub const LEAD_FIELD_CATALOG: [FieldSpec; 18] = [
             "is it running",
             "does it run",
             "condition",
+            "inoperable",
+            "inop",
+            "non-operable",
+            "non operable",
+            "not operable",
+            "non-running",
+            "non running",
+            "not running",
+            "does not run",
+            "doesn't run",
+            "doesnotrun",
             "operable",
             "running",
             "runs",
@@ -624,6 +635,33 @@ mod tests {
             let value = triple.get(1).and_then(Value::as_str);
             let expected = triple.get(2).and_then(Value::as_str).unwrap_or_default();
             assert_eq!(field_status(key, value), expected, "{key} {value:?}");
+        }
+    }
+
+    fn condition_of(text: &str) -> (Option<String>, Option<String>) {
+        let parsed = parse_email_fields(Some(text), &[]);
+        let field = parsed["fields"].as_array().and_then(|fields| fields.iter().find(|f| f["key"] == "condition"));
+        let text = |name: &str| field.and_then(|f| f[name].as_str()).map(str::to_owned);
+        (text("matched_label"), text("value"))
+    }
+
+    #[test]
+    fn a_condition_label_is_reported_whole() {
+        let cases = [
+            ("Vehicle Condition: Yes", "vehicle condition", "Yes"),
+            ("inOp: Yes", "inop", "Yes"),
+            ("Inoperable: No", "inoperable", "No"),
+            ("Vehicle Inoperable: Yes", "inoperable", "Yes"),
+            ("Non-Operable: Yes", "non-operable", "Yes"),
+            ("Non Running: Yes", "non running", "Yes"),
+            ("Not Running: No", "not running", "No"),
+            ("Doesnotrun1: Yes", "doesnotrun", "Yes"),
+            ("Does Not Run: No", "does not run", "No"),
+            ("Operable: Yes", "operable", "Yes"),
+            ("Is Running: Yes", "running", "Yes"),
+        ];
+        for (line, label, value) in cases {
+            assert_eq!(condition_of(line), (Some(label.to_owned()), Some(value.to_owned())), "{line}");
         }
     }
 
