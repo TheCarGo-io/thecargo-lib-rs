@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+Fixed:
+- `lead_fields`: `Inop:`, `Inoperable:`, `Non-Operable:`, `Not Operable:`, `Non-Running:`, `Not Running:`, `Does Not Run:` and `Doesnotrun1:` are default labels of the condition field; `Inop:` and the last two were not read, the others matched on their `operable` / `running` tail.
+
 ## 0.2.0 (unreleased)
 
 Breaking:
